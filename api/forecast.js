@@ -8,7 +8,7 @@ const TTL_SECONDS = 900;
 const STALE_SECONDS = 21600;
 
 function cacheKey(loc) {
-  return [loc.lat, loc.lon, loc.elevation, loc.timezone, "hourly-v1", "5days"].join("|");
+  return [loc.lat, loc.lon, loc.elevation, loc.timezone, "hourly-v4", "5days"].join("|");
 }
 
 export default async function (req, res) {
@@ -20,6 +20,9 @@ export default async function (req, res) {
   if (!result.rows.length) return res.status(404).json({ error: "Saved location not found or archived." });
   const row = result.rows[0];
   const loc = { id:row.id, name:row.name, subtitle:row.subtitle, lat:Number(row.latitude), lon:Number(row.longitude), elevation:Number(row.elevation_m), timezone:row.timezone };
+  if (!Number.isFinite(loc.lat) || !Number.isFinite(loc.lon) || (loc.lat===0 && loc.lon===0) || Math.abs(loc.lat)>90 || Math.abs(loc.lon)>180) {
+    return res.status(422).json({ error:"This saved location has missing or invalid coordinates. Update its map position before using solar and sky forecasts." });
+  }
   const key = cacheKey(loc);
 
   try {
@@ -61,9 +64,10 @@ export default async function (req, res) {
         provider: "Open-Meteo"
       };
       forecast.scoring = {
-        version: "sunset-colour-v2",
-        weights: { highCloud: 34, midCloud: 8, lowCloud: 28, visibility: 8, precipitationProbability: 12 },
-        note: "Weights are normalized over available inputs. This remains a heuristic: cloud optical thickness, gaps, western-horizon position and aerosol optical depth are not measured."
+        version: "sky-experience-v5-time-windows",
+        sunsetColourWeights: { highCloud: 27, midCloud: 23, lowCloud: 12, visibility: 18, precipitationProbability: 10, humidity: 10 },
+        afterglowWeights: { highCloud: 34, midCloud: 30, lowCloud: 8, visibility: 10, precipitationProbability: 10, humidity: 8 },
+        note: "Visibility uses -60, -30 and 0 minute samples. Colour uses -45, -15 and +15 minute samples. Afterglow uses +15, +45 and +75 minute samples. Each window aggregates hourly forecast inputs resolved to the nearest provider hour. These are regional model proxies, not local sky observations."
       };
       const fetchedAt = new Date().toISOString();
       const expiresAt = new Date(Date.now() + TTL_SECONDS * 1000).toISOString();

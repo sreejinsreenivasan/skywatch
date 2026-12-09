@@ -12,16 +12,34 @@ function fmtDateTime(d){
 }
 function scoreWord(n){return n>=75?"Strong potential":n>=55?"Worth watching":n>=35?"Limited potential":"Low potential"}
 function cap(v){return v==null?"Not available":Math.round(v)+"%"}
-function labelFor(k){return ({sunrise_sunset:"Sunrise / sunset",twilight:"Twilight / blue hour",lunar_halo:"Lunar halo"})[k]||k}
+function labelFor(k){return ({sunrise_sunset:"Sunrise / sunset",twilight:"Twilight / blue hour",lunar_halo:"Lunar halo",moonlit_cloudscape:"Moonlit cloudscape"})[k]||k}
 function cloudReasons(c){
   if(!c)return ["Cloud-layer data is unavailable for this time."];
   const out=[];
   if(c.high!=null)out.push("High cloud: "+Math.round(c.high)+"% — "+(c.high>=12&&c.high<=68?"some high-level texture may catch sunlight":"high-cloud cover is outside the model's preferred band"));
+  if(c.mid!=null)out.push("Mid-level cloud: "+Math.round(c.mid)+"% — "+(c.mid>=5&&c.mid<=45?"potential texture in the middle layers":"limited or dense mid-level cloud cover"));
   if(c.low!=null)out.push("Low cloud: "+Math.round(c.low)+"% — "+(c.low<25?"relatively little low-level obstruction":"low cloud may hide the horizon or Moon"));
   if(c.visibility!=null)out.push("Visibility: "+(c.visibility/1000).toFixed(1)+" km");
   if(c.precip!=null)out.push("Precipitation probability: "+Math.round(c.precip)+"%");
   if(!out.length)out.push("The provider returned incomplete cloud data.");
   return out;
+}
+function recommendationSummary(c,mode="colour"){
+  if(!c)return "Cloud-layer details are unavailable, so this recommendation is based on the overall forecast score.";
+  const reasons=[];
+  if(mode==="visibility"){
+    if(c.low!=null&&c.low<25)reasons.push("low cloud is relatively limited near the horizon");
+    if(c.visibility!=null&&c.visibility>=8000)reasons.push("forecast visibility is good");
+    if(c.precip!=null&&c.precip<=20)reasons.push("rain risk is low");
+  }else{
+    if(c.high!=null&&c.high>=(mode==="afterglow"?18:12)&&c.high<=(mode==="afterglow"?62:65))reasons.push("high cloud is in a useful range for catching colour");
+    if(mode!=="afterglow"&&c.mid!=null&&c.mid>=5&&c.mid<=45)reasons.push("some mid-level cloud may add texture");
+    if(c.low!=null&&c.low<25)reasons.push("low-cloud obstruction is relatively limited");
+    if(c.visibility!=null&&c.visibility>=8000)reasons.push("forecast visibility is good");
+    if(c.precip!=null&&c.precip<=20)reasons.push("rain risk is low");
+  }
+  if(!reasons.length)reasons.push("its combined forecast score is the strongest among your saved places");
+  return "Why this place: "+reasons.join("; ")+".";
 }
 function Metric({label,value,sub}){return html`<div className="metric"><span>${label}</span><strong>${value}</strong><small>${sub||""}</small></div>`;}
 function ReasonList({items}){return html`<div className="reason-list">${items.map((x,i)=>html`<div className="reason" key=${i}><i className="reason-dot"></i><span>${x}</span></div>`)}</div>`;}
@@ -85,7 +103,7 @@ function App(){
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState("");
   const [selectedDate,setSelectedDate]=useState("");
-  const [active,setActive]=useState("sun");
+  const [active,setActive]=useState("sunset");
   const [navSection,setNavSection]=useState("today");
   const [appearance,setAppearance]=useState("adaptive");
   const [clockNow,setClockNow]=useState(Date.now());
@@ -112,11 +130,62 @@ function App(){
   const emptyLocation={name:"",subtitle:"",latitude:"",longitude:"",elevation_m:"0",timezone:"Asia/Kolkata",is_favourite:false,is_primary:false,observation_notes:"",coordinates_verified:false};
   const [locationForm,setLocationForm]=useState(emptyLocation);
   const searchSequence=useRef(0);
-  const [discoverTarget,setDiscoverTarget]=useState("sunset");
+  const [discoverTarget,setDiscoverTarget]=useState("sunset-colour");
   const [discoverRegion,setDiscoverRegion]=useState("saved");
   const [discoveryForecasts,setDiscoveryForecasts]=useState({});
   const [photoBusy,setPhotoBusy]=useState(false),[photoError,setPhotoError]=useState("");
   const [photoMeta,setPhotoMeta]=useState(null),[photoName,setPhotoName]=useState(""),[photoDirection,setPhotoDirection]=useState("unknown"),[photoSaving,setPhotoSaving]=useState(false);
+  const [locationPhotos,setLocationPhotos]=useState([]),[photosLoading,setPhotosLoading]=useState(false);
+  const [account,setAccount]=useState(null),[bookmarks,setBookmarks]=useState([]),[accountBusy,setAccountBusy]=useState(false);
+  const [preferences,setPreferences]=useState({preferred_observation:"sunset",units:"metric",timezone_override:""});
+  const [preferencesBusy,setPreferencesBusy]=useState(false),[preferencesMessage,setPreferencesMessage]=useState("");
+  async function refreshBookmarks(){
+    if(!account){setBookmarks([]);return;}
+    try{const r=await fetch(API+"/bookmarks",{cache:"no-store"});const j=await r.json();if(r.ok)setBookmarks(j.bookmarks||[]);}
+    catch(e){console.warn("Could not load personal bookmarks",e);}
+  }
+  useEffect(()=>{let live=true;const A=window.hatchable?.auth;if(!A)return;
+    A.getSession().then(s=>{if(live){setAccount(s?.user||null);}}).catch(()=>{if(live)setAccount(null);});
+    return()=>{live=false;};
+  },[]);
+  useEffect(()=>{
+    if(account){refreshBookmarks();loadPreferences();}else{setBookmarks([]);setPreferences({preferred_observation:"sunset",units:"metric",timezone_override:""});}
+    loadObservations();
+    loadLocationPhotos();
+  },[account?.id]);
+  async function loadPreferences(){
+    try{const r=await fetch(API+"/account/preferences",{cache:"no-store"});const j=await r.json();if(r.ok&&j.preferences)setPreferences({...j.preferences,timezone_override:j.preferences.timezone_override||""});}
+    catch(e){console.warn("Could not load account preferences",e);}
+  }
+  async function savePreferences(){
+    setPreferencesBusy(true);setPreferencesMessage("");
+    try{const r=await fetch(API+"/account/preferences",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(preferences)});const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not save settings.");setPreferencesMessage("Your preferences have been saved.");}
+    catch(e){setPreferencesMessage(e.message||"Could not save settings.");}
+    finally{setPreferencesBusy(false);}
+  }
+  async function saveBookmark(id){
+    if(!account){window.location.href="/login?next="+encodeURIComponent("/");return;}
+    setAccountBusy(true);
+    try{const r=await fetch(API+"/bookmarks",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({location_id:id})});const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not save this place.");await refreshBookmarks();}
+    catch(e){setLocationMessage(e.message||"Could not save this place.");}
+    finally{setAccountBusy(false);}
+  }
+  async function removeBookmark(id){
+    setAccountBusy(true);
+    try{const r=await fetch(API+"/bookmarks",{method:"DELETE",headers:{"Content-Type":"application/json"},body:JSON.stringify({location_id:id})});const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not remove this place.");await refreshBookmarks();}
+    catch(e){setLocationMessage(e.message||"Could not remove this place.");}
+    finally{setAccountBusy(false);}
+  }
+  async function setPrimaryBookmark(id){
+    if(!account){window.location.href="/login?next="+encodeURIComponent("/");return;}
+    setAccountBusy(true);
+    try{const r=await fetch(API+"/bookmarks",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({location_id:id})});const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not set your primary place.");setLocation(id);await refreshBookmarks();}
+    catch(e){setLocationMessage(e.message||"Save this place first.");}
+    finally{setAccountBusy(false);}
+  }
+  async function signOut(){
+    try{await window.hatchable.auth.signOut();}finally{setAccount(null);setBookmarks([]);setLocation("minalur");}
+  }
   const [photoPlaceQuery,setPhotoPlaceQuery]=useState(""),[photoPlaceResults,setPhotoPlaceResults]=useState([]),[photoPlaceBusy,setPhotoPlaceBusy]=useState(false);
 
 
@@ -156,27 +225,10 @@ function App(){
     finally{if(sequence===searchSequence.current)setLocationSearching(false);}
   }
   async function chooseSearchResult(place){
-    const duplicate=locations.find(x=>!x.is_archived&&Math.abs(Number(x.latitude)-Number(place.latitude))<0.0001&&Math.abs(Number(x.longitude)-Number(place.longitude))<0.0001);
-    if(duplicate){
-      setLocation(duplicate.id);setLocationSearchError(duplicate.name+" is already saved. Switched to that station.");
-      setLocationResults([]);return;
-    }
-    setLocationBusy(true);setLocationSearchError("");
-    try{
-      const payload={name:place.name||"New location",subtitle:[place.admin1,place.country].filter(Boolean).join(", "),latitude:Number(place.latitude),longitude:Number(place.longitude),elevation_m:0,timezone:place.timezone||"Asia/Kolkata",is_favourite:false,is_primary:false,observation_notes:"Added from place search. Verify the exact observation point and elevation.",coordinates_verified:false};
-      const r=await fetch(API+"/locations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
-      const j=await r.json();
-      if(!r.ok)throw new Error(j.error||"Could not add this location.");
-      const saved=j.location;
-      const refreshed=await loadLocations(true);
-      if(saved?.id)setLocation(saved.id);
-      setLocationResults([]);
-      setLocationQuery("");
-      setLocationSearchError((saved?.name||place.name)+" added to your locations.");
-      setLocationFormOpen(false);
-      setEditingLocation(null);
-    }catch(e){setLocationSearchError(e.message||"Could not add this location.");}
-    finally{setLocationBusy(false);}
+    const match=locations.find(x=>!x.is_archived&&(Math.abs(Number(x.latitude)-Number(place.latitude))<0.0001&&Math.abs(Number(x.longitude)-Number(place.longitude))<0.0001||x.name.toLowerCase()===String(place.name||"").toLowerCase()));
+    if(match){setLocation(match.id);setLocationSearchError("Switched to "+match.name+".");}
+    else setLocationSearchError((place.name||"That place")+" is not in the shared Skywatch catalogue yet. A catalogue administrator can add it.");
+    setLocationResults([]);
   }
   function startEditLocation(loc){
     setEditingLocation(loc.id);
@@ -188,7 +240,7 @@ function App(){
     setLocationBusy(true);setLocationMessage("");
     try{
       const payload={...locationForm,latitude:Number(locationForm.latitude),longitude:Number(locationForm.longitude),elevation_m:Number(locationForm.elevation_m)};
-      const r=await fetch(API+"/locations",{method:editingLocation?"PUT":"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(editingLocation?{...payload,id:editingLocation}:{...payload})});
+      const r=await fetch(API+"/admin/locations",{method:editingLocation?"PUT":"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(editingLocation?{...payload,id:editingLocation}:{...payload})});
       const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not save location");
       await loadLocations(true);setEditingLocation(null);setLocationForm({...emptyLocation});setLocationFormOpen(false);setLocationMessage("Location saved.");
       if(j.location?.id)setLocation(j.location.id);
@@ -198,7 +250,7 @@ function App(){
   async function locationAction(id,action,value){
     setLocationBusy(true);setLocationMessage("");
     try{
-      const r=await fetch(API+"/locations",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,action,value})});
+      const r=await fetch(API+"/admin/locations",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,action,value})});
       const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not update location");
       const refreshed=await loadLocations(true);
       if(action==="primary"||action==="restore")setLocation(id);
@@ -217,16 +269,29 @@ function App(){
     })).then(entries=>{if(!cancelled)setDiscoveryForecasts(Object.fromEntries(entries));});
     return ()=>{cancelled=true;};
   },[locations]);
-  const discoverRanked=locations.filter(x=>!x.is_archived).map(loc=>{
+  async function loadLocationPhotos(){
+    setPhotosLoading(true);
+    try{const r=await fetch(API+"/photos?limit=100",{cache:"no-store"});const j=await r.json();if(r.ok)setLocationPhotos(j.photos||[]);}
+    catch(e){}
+    finally{setPhotosLoading(false);}
+  }
+  useEffect(()=>{if(navSection==="discover"||navSection==="places")loadLocationPhotos();},[navSection]);
+  const discoverIsSunrise=discoverTarget.startsWith("sunrise");
+  const discoverMetric=discoverTarget.endsWith("visibility")?"visibility":discoverTarget==="sunset-afterglow"?"afterglow":"colour";
+  const discoverRanked=locations.filter(x=>!x.is_archived&&Number.isFinite(Number(x.latitude))&&Number.isFinite(Number(x.longitude))&&!(Number(x.latitude)===0&&Number(x.longitude)===0)).map(loc=>{
     const f=discoveryForecasts[loc.id];const d=f?.days?.find(x=>x.isToday)||f?.days?.[0];
+    const phase=discoverIsSunrise?d?.dawn:d?.dusk;
     let score=0,label="Forecast unavailable",reason="Forecast has not loaded yet.",confidence="No data";
-    if(d){
-      score=Math.round(discoverTarget==="sunrise"?(d.dawn?.colour??0):discoverTarget==="afterglow"?(d.dusk?.afterglow??0):discoverTarget==="sunset-visibility"?(d.dusk?.visibility??0):(d.dusk?.colour??0));
+    if(d&&phase){
+      score=Math.round(phase[discoverMetric]??0);
       label=score>=75?"Strong potential":score>=55?"Worth watching":score>=35?"Limited potential":"Low potential";
-      reason=discoverTarget==="afterglow"?"Post-sunset cloud illumination estimate":discoverTarget==="sunrise"?"Eastern-sky morning colour estimate":discoverTarget==="sunset-visibility"?"Estimated direct Sun visibility":"Western-sky evening colour estimate";
-      confidence=(d.dusk?.confidence??d.dawn?.confidence??0)+"% model confidence";
+      const conditions=discoverIsSunrise?d.conditions?.morning:d.conditions?.evening;
+      const focus=discoverIsSunrise?"Sunrise":discoverMetric==="afterglow"?"Afterglow":discoverMetric==="visibility"?"Direct-Sun visibility":"Sunset colour";
+      reason=focus+" · "+recommendationSummary(conditions,discoverMetric).replace("Why this place: ","");
+      confidence=(phase.confidence??0)+"% model confidence";
     }
-    return {loc,forecast:d,score,label,reason,confidence};
+    const photo=locationPhotos.find(p=>p.location_id===loc.id);
+    return {loc,forecast:d,score,label,reason,confidence,photo,eventTime:discoverIsSunrise?d?.sunrise:d?.sunset};
   }).sort((a,b)=>b.score-a.score);
 
   function tagValue(tag){
@@ -282,7 +347,7 @@ function App(){
       const camera=[tagValue(exif.Make),tagValue(exif.Model)].filter(Boolean).join(" ");
       const focal=tagValue(exif.FocalLength)||"";
       const preview=URL.createObjectURL(file);
-      setPhotoMeta({filename:file.name,...gps,captureTime,camera:String(camera),focalLength:String(focal),preview});
+      setPhotoMeta({file,filename:file.name,...gps,captureTime,camera:String(camera),focalLength:String(focal),preview});
       setPhotoName(file.name.replace(/\.[^.]+$/,"").slice(0,70));
       if(gps.latitude!=null)setPhotoError("GPS location found. Check the map position before saving.");
       else setPhotoError("No GPS coordinates found in this file. This is common when photos are shared through messaging or social apps. Search for the place below, or use your current location.");
@@ -315,32 +380,53 @@ function App(){
     },{enableHighAccuracy:true,timeout:12000,maximumAge:60000});
   }
 
+  async function optimizePhoto(file){
+    if(!file)return null;
+    try{
+      const bitmap=await createImageBitmap(file);
+      const scale=Math.min(1,1800/Math.max(bitmap.width,bitmap.height));
+      const canvas=document.createElement("canvas");
+      canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+      canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+      const ctx=canvas.getContext("2d",{alpha:false});
+      ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close?.();
+      const blob=await new Promise(resolve=>canvas.toBlob(resolve,"image/jpeg",0.84));
+      return blob||file;
+    }catch(e){return file;}
+  }
   async function savePhotoViewpoint(){
     if(!photoMeta||photoMeta.latitude==null||photoMeta.longitude==null||!photoName.trim())return;
     setPhotoSaving(true);setPhotoError("");
+    let locationId="";
     try{
       const duplicate=locations.find(x=>!x.is_archived&&Math.abs(Number(x.latitude)-photoMeta.latitude)<0.0005&&Math.abs(Number(x.longitude)-photoMeta.longitude)<0.0005);
-      if(duplicate){
-        setLocation(duplicate.id);setPhotoError(duplicate.name+" is already in your locations. Switched to it.");
-        clearPhoto();return;
+      if(duplicate){locationId=duplicate.id;}
+      else{
+        const payload={
+          name:photoName.trim(),subtitle:photoMeta.placeLabel||"Imported from photograph",
+          latitude:photoMeta.latitude,longitude:photoMeta.longitude,elevation_m:0,
+          timezone:photoMeta.timezone||"Asia/Kolkata",is_favourite:true,is_primary:false,
+          observation_notes:"Viewpoint added from photo metadata or user-selected location. Capture time: "+(photoMeta.captureTime||"not available")+". Viewing direction: "+photoDirection+". Verify exact viewpoint and elevation.",
+          coordinates_verified:false
+        };
+        const r=await fetch(API+"/locations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+        const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not save viewpoint.");
+        locationId=j.location?.id||"";
       }
-      const payload={
-        name:photoName.trim(),
-        subtitle:photoMeta.placeLabel||"Imported from photograph",
-        latitude:photoMeta.latitude,
-        longitude:photoMeta.longitude,
-        elevation_m:0,
-        timezone:photoMeta.timezone||"Asia/Kolkata",
-        is_favourite:true,
-        is_primary:false,
-        observation_notes:"Viewpoint added from photo metadata or user-selected location. Capture time: "+(photoMeta.captureTime||"not available")+". Viewing direction: "+photoDirection+". Verify exact viewpoint and elevation.",
-        coordinates_verified:false
-      };
-      const r=await fetch(API+"/locations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
-      const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not save viewpoint.");
-      await loadLocations(true);if(j.location?.id)setLocation(j.location.id);
-      clearPhoto();setPhotoError("Viewpoint added to your locations.");
-    }catch(e){setPhotoError(e.message||"Could not save viewpoint.");}
+      if(!locationId)throw new Error("The viewpoint was saved but its ID was not returned.");
+      const blob=await optimizePhoto(photoMeta.file);
+      if(!blob)throw new Error("The viewpoint was saved, but the photograph could not be prepared.");
+      const form=new FormData();
+      form.append("file",blob,photoMeta.filename.replace(/\.[^.]+$/,"")+".jpg");
+      form.append("location_id",locationId);form.append("caption",photoName.trim());
+      form.append("captured_at",photoMeta.captureTime?new Date(photoMeta.captureTime.replace(" ","T")).toISOString():"");
+      form.append("latitude",String(photoMeta.latitude));form.append("longitude",String(photoMeta.longitude));
+      form.append("camera",photoMeta.camera||"");form.append("viewing_direction",photoDirection);
+      const upload=await fetch(API+"/photos",{method:"POST",body:form});
+      const uploaded=await upload.json();if(!upload.ok)throw new Error(uploaded.error||"Viewpoint saved, but photo upload failed.");
+      await loadLocations(true);await loadLocationPhotos();setLocation(locationId);
+      clearPhoto();setPhotoError(duplicate?"Photograph added to your existing viewpoint.":"Viewpoint and photograph saved.");
+    }catch(e){setPhotoError(e.message||"Could not save viewpoint and photograph.");}
     finally{setPhotoSaving(false);}
   }
   function clearPhoto(){
@@ -362,7 +448,7 @@ function App(){
     finally{setLoading(false);}
   }
   async function loadObservations(){
-    try{const r=await fetch(API+"/observations");if(r.ok){const j=await r.json();setObservations(j.observations||[]);}}catch(e){}
+    try{const r=await fetch(API+"/observations",{cache:"no-store"});if(r.ok){const j=await r.json();setObservations(j.observations||[]);}}catch(e){}
   }
   useEffect(()=>{loadForecast(location);},[location]);
   useEffect(()=>{if(!showLocations)return;const q=locationQuery.trim();searchSequence.current+=1;if(q.length<2){setLocationResults([]);setLocationSearchError("");setLocationSearching(false);return;}const timer=setTimeout(()=>searchLocations(q),300);return ()=>clearTimeout(timer);},[locationQuery,showLocations]);
@@ -370,15 +456,18 @@ function App(){
   const forecastDays=Array.isArray(data?.days)?data.days:[];
   const twilightDays=Array.isArray(data?.twilight)?data.twilight:[];
   const haloDays=Array.isArray(data?.halos)?data.halos:[];
+  const moonlitDays=Array.isArray(data?.moonlitCloudscapes)?data.moonlitCloudscapes:[];
   const day=forecastDays.find(x=>x.date===selectedDate)||forecastDays[0]||null;
   const twilight=twilightDays.find(x=>x.date===selectedDate)||twilightDays[0]||null;
   const halo=haloDays.find(x=>x.date===selectedDate)||data?.halo||null;
+  const moonlit=moonlitDays.find(x=>x.date===selectedDate)||data?.moonlitCloudscape||null;
   const locName=data?.location?.name||"Skywatch";
   const localTime=(d)=>!d?"—":new Intl.DateTimeFormat("en-IN",{timeZone:data?.timezone||"Asia/Kolkata",hour:"2-digit",minute:"2-digit",hour12:true}).format(new Date(d));
   const sunsetScore=day?.dusk?.colour??0;
   const haloScore=halo?.score??0;
-  const scene = active==="halo" && haloScore>=50 ? "lunar" : active==="twilight" ? "twilight" : active==="sun" && sunsetScore>=55 ? "sunset" : (haloScore>=72 ? "lunar" : sunsetScore>=55 ? "sunset" : "twilight");
-  const sceneLabel = scene==="sunset" ? "Sunset colours" : scene==="lunar" ? "Lunar atmosphere" : "Blue-hour atmosphere";
+  const moonlitScore=moonlit?.score??0;
+  const scene = active==="halo" && haloScore>=50 ? "lunar" : active==="moonlit" && moonlitScore>=45 ? "moonlit" : active==="twilight" ? "twilight" : active==="sun" && sunsetScore>=55 ? "sunset" : (moonlitScore>=72 ? "moonlit" : haloScore>=72 ? "lunar" : sunsetScore>=55 ? "sunset" : "twilight");
+  const sceneLabel = scene==="sunset" ? "Sunset colours" : scene==="moonlit" ? "Moonlit cloudscape" : scene==="lunar" ? "Lunar atmosphere" : "Blue-hour atmosphere";
   const localHour=Number(new Intl.DateTimeFormat("en-IN",{timeZone:data?.timezone||"Asia/Kolkata",hour:"2-digit",hourCycle:"h23"}).format(new Date()));
   const currentDay=forecastDays.find(x=>x.isToday)||forecastDays[0]||null;
   const adaptiveMode=currentDay?.sunrise&&currentDay?.sunset&&new Date()>=new Date(currentDay.sunrise)&&new Date()<=new Date(currentDay.sunset)?"light":"dark";
@@ -395,13 +484,16 @@ function App(){
   const eventDateLabel=nextSkyEvent?.date===currentDay?.date?"Today":nextSkyEvent?.date||"";
   const eventScoreLabel=nextSkyEvent?.score>=75?"Strong potential":nextSkyEvent?.score>=55?"Worth watching":nextSkyEvent?.score>=35?"Limited potential":"Low potential";
   const eventTarget=nextSkyEvent?.type==="sunrise"?"sunrise":"sunset";
-  const regionalChoices=locations.filter(x=>!x.is_archived).map(loc=>{
+  const regionalChoices=locations.filter(x=>!x.is_archived&&Number.isFinite(Number(x.latitude))&&Number.isFinite(Number(x.longitude))&&!(Number(x.latitude)===0&&Number(x.longitude)===0)).map(loc=>{
     const f=discoveryForecasts[loc.id]||(loc.id===location?data:null);
     const fd=f?.days?.find(x=>x.date===nextSkyEvent?.date);
     const score=nextSkyEvent?.type==="sunrise"?(fd?.dawn?.colour??0):(fd?.dusk?.colour??0);
     return {loc,score,forecast:fd,confidence:nextSkyEvent?.type==="sunrise"?(fd?.dawn?.confidence??0):(fd?.dusk?.confidence??0)};
   }).filter(x=>x.score>0).sort((a,b)=>b.score-a.score);
   const recommendedPlace=regionalChoices[0]||{loc:locations.find(x=>x.id===location)||data?.location,score:nextSkyEvent?.score??0,confidence:nextSkyEvent?.confidence??0};
+  const recommendationDay=recommendedPlace.forecast||nextSkyEvent?.day;
+  const recommendedConditions=nextSkyEvent?.type==="sunrise"?recommendationDay?.conditions?.morning:recommendationDay?.conditions?.evening;
+  const recommendedWhy=recommendationSummary(recommendedConditions);
   const recommendedIsOther=recommendedPlace?.loc?.id&&recommendedPlace.loc.id!==location;
   const visualScene=eventClose?(nextSkyEvent?.type==="sunrise"?"sunrise":"sunset"):(localHour>=5&&localHour<18?"day":"night");
 
@@ -413,6 +505,7 @@ function App(){
   const countdownText=eventHours==null?"No upcoming event in forecast":eventHours<1?Math.max(1,Math.round(eventHours*60))+" min":Math.floor(eventHours)+"h "+Math.round((eventHours%1)*60)+"m";
 
   async function saveObservation(){
+    if(!account){window.location.href="/login?next="+encodeURIComponent("/");return;}
     setSaving(true);setMessage("");
     try{
       const r=await fetch(API+"/observations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({location,phenomenon,rating,notes})});
@@ -429,7 +522,8 @@ function App(){
   <main className=${"shell theme-"+active+" profile-"+profile+" scene-"+scene+" appearance-"+appearanceMode}>
     <header className="topbar">
       <div className="brand"><div className="brand-mark">✳</div><div><div className="brand-name">SKYWATCH</div><div className="brand-sub">Atmospheric intelligence</div></div></div>
-      <div className="header-location"><div className="station-select-wrap"><label htmlFor="header-location-select">OBSERVING FROM</label><select id="header-location-select" value=${location} onChange=${e=>setLocation(e.target.value)}>${locations.filter(x=>!x.is_archived).map(x=>html`<option value=${x.id}>${x.name}${x.is_primary?" · Primary":""}</option>`)}</select></div><div className="appearance-select-wrap"><label htmlFor="appearance-select">APPEARANCE</label><select id="appearance-select" value=${appearance} onChange=${e=>setAppearance(e.target.value)}><option value="adaptive">Adaptive</option><option value="dark">Dark</option><option value="light">Light</option></select></div><button className="manage-locations-button" onClick=${()=>{setShowLocations(true);setEditingLocation(null);setLocationMessage("");}}>Locations ↗</button></div>
+      <a className="research-nav-link" href="/research">Research ↗</a>
+      <div className="header-location"><div className="station-select-wrap"><label htmlFor="header-location-select">OBSERVING FROM</label><select id="header-location-select" value=${location} onChange=${e=>setLocation(e.target.value)}>${locations.filter(x=>!x.is_archived).map(x=>html`<option value=${x.id}>${x.name}${x.is_primary?" · Primary":""}</option>`)}</select></div><div className="appearance-select-wrap"><label htmlFor="appearance-select">APPEARANCE</label><select id="appearance-select" value=${appearance} onChange=${e=>setAppearance(e.target.value)}><option value="adaptive">Adaptive</option><option value="dark">Dark</option><option value="light">Light</option></select></div><button className="manage-locations-button" onClick=${()=>{setShowLocations(true);setEditingLocation(null);setLocationMessage("");}}>Locations ↗</button><div className="account-control">${account?html`<span className="account-email">${account.email}</span><button className="manage-locations-button" onClick=${signOut}>Sign out</button>`:html`<button className="manage-locations-button" onClick=${()=>window.location.href="/login?next="+encodeURIComponent("/")}>Sign in</button>`}</div></div>
     </header>
 
     ${showLocations?html`
@@ -439,8 +533,8 @@ function App(){
           <button className="location-close" onClick=${()=>{setShowLocations(false);setLocationFormOpen(false);}}>Close ×</button>
         </div>
         <div className="location-toolbar">
-          <div className="location-count"><strong>${locations.filter(x=>!x.is_archived).length}</strong><span>ACTIVE STATIONS</span><i>·</i><strong>${locations.filter(x=>x.is_favourite&&!x.is_archived).length}</strong><span>FAVOURITES</span></div>
-          <button className="location-add" onClick=${startNewLocation}>＋ Add a location</button>
+          <div className="location-count"><strong>${locations.filter(x=>!x.is_archived).length}</strong><span>SHARED PLACES</span><i>·</i><strong>${bookmarks.length}</strong><span>YOUR SAVED PLACES</span></div>
+          <span className="location-catalogue-note">SHARED CATALOGUE · SAVE PLACES TO YOUR ACCOUNT</span>
         </div>
         <div className="location-search">
           <div><span className="eyebrow">FIND A PLACE</span><p>Type to see live results. Select a place to add it directly to your stations.</p></div>
@@ -452,14 +546,13 @@ function App(){
         <div className="saved-locations-list">
           ${locations.filter(loc=>!loc.is_archived).map(loc=>html`
             <article key=${loc.id} className=${"saved-location-card observatory-location-card "+(location===loc.id?"is-current":"")}>
-              <div className="location-card-top"><div className="location-card-tags">${location===loc.id?html`<span className="location-tag tag-current">CURRENT STATION</span>`:null}${loc.is_primary?html`<span className="location-tag">PRIMARY</span>`:null}${loc.is_favourite?html`<span className="location-tag tag-favourite">★ FAVOURITE</span>`:null}</div><button className="location-more" onClick=${()=>startEditLocation(loc)}>Edit details ↗</button></div>
+              <div className="location-card-top"><div className="location-card-tags">${location===loc.id?html`<span className="location-tag tag-current">CURRENT STATION</span>`:null}${loc.is_primary?html`<span className="location-tag">PRIMARY</span>`:null}${loc.is_favourite?html`<span className="location-tag tag-favourite">★ FAVOURITE</span>`:null}</div>null</div>
               <h3>${loc.name}</h3><p className="location-subtitle">${loc.subtitle||"Saved observation location"}</p>
+              ${locationPhotos.some(p=>p.location_id===loc.id)?html`<div className="location-photo-gallery"><span>VIEWPOINT PHOTOGRAPHS</span><div>${locationPhotos.filter(p=>p.location_id===loc.id).slice(0,5).map(photo=>html`<a href=${photo.url} target="_blank" rel="noopener" title=${photo.caption||photo.filename}><img src=${photo.url} alt=${photo.caption||("Photograph of "+loc.name)} loading="lazy"/></a>`)}</div></div>`:null}
               <div className="location-coordinates"><span>LAT <strong>${Number(loc.latitude).toFixed(4)}°</strong></span><span>LON <strong>${Number(loc.longitude).toFixed(4)}°</strong></span><span>ELEV <strong>${loc.elevation_m??0} m</strong></span></div>
-              <div className="location-card-bottom"><span className="location-zone">${loc.timezone||"Timezone not set"} · ${loc.coordinates_verified?"Coordinates verified":"Approximate coordinates"}</span><div className="location-card-actions">
+              <div className="location-card-bottom"><span className="location-zone">${loc.timezone||"Timezone not set"} · ${loc.coordinates_verified?"Coordinates verified":"Approximate coordinates"}</span><div className="location-card-actions">${bookmarks.some(b=>b.id===loc.id)?html`<button disabled=${accountBusy} onClick=${()=>removeBookmark(loc.id)}>★ Saved</button>`:html`<button disabled=${accountBusy} onClick=${()=>saveBookmark(loc.id)}>☆ Save place</button>`}${bookmarks.some(b=>b.id===loc.id)?html`<button disabled=${accountBusy} onClick=${()=>setPrimaryBookmark(loc.id)}>${bookmarks.find(b=>b.id===loc.id)?.is_primary?"Primary ✓":"Set primary"}</button>`:null}
                 ${location!==loc.id?html`<button className="location-use" disabled=${locationBusy} onClick=${()=>{setLocation(loc.id);setShowLocations(false);}}>Observe here</button>`:html`<span className="location-active-label">Observing here ✓</span>`}
-                <button aria-label=${loc.is_favourite?"Remove favourite":"Add favourite"} disabled=${locationBusy} onClick=${()=>locationAction(loc.id,"favourite",!loc.is_favourite)}>${loc.is_favourite?"★":"☆"}</button>
-                ${!loc.is_primary?html`<button disabled=${locationBusy} onClick=${()=>locationAction(loc.id,"primary")}>Set primary</button>`:null}
-                <button disabled=${locationBusy} onClick=${()=>locationAction(loc.id,"archive")}>${"Archive"}</button>
+                ${account?(bookmarks.some(b=>b.id===loc.id)?html`<button disabled=${accountBusy} onClick=${()=>removeBookmark(loc.id)}>Saved · Remove</button>`:html`<button disabled=${accountBusy} onClick=${()=>saveBookmark(loc.id)}>＋ Save to my places</button>`):html`<button onClick=${()=>window.location.href="/login?next="+encodeURIComponent("/")}>Sign in to save</button>`}
               </div></div>
             </article>`)}
         </div>
@@ -491,6 +584,8 @@ function App(){
 <section className="app-screen ${navSection==="today"?"screen-active":"screen-hidden"}" id="screen-today">
 
 
+<!-- Philosophy section moved below today's sky content. -->
+
 <section className="sky-canvas live-sky-hero sky-simulator-hero">
   <div className="simulation-art"><SkySimulation phase=${simulationPhase} conditions=${simulationConditions} score=${simulationScore} cloudDataLabel="Open-Meteo"/></div>
   <div className="sky-canvas-copy">
@@ -505,22 +600,29 @@ function App(){
     <div className="sky-canvas-time">${eventClose?(recommendedPlace.loc?.name||locName):eventTime}</div>
     <div className="canvas-confidence">${eventClose?eventTime+" · "+(nextSkyEvent?.type||"").toUpperCase():eventTitle+" · "+countdownText}</div>
     ${eventClose&&recommendedIsOther?html`<button className="hero-recommend-button" onClick=${()=>setLocation(recommendedPlace.loc.id)}>VIEW AT ${recommendedPlace.loc.name.toUpperCase()} ↗</button>`:null}
-    ${eventClose&&!recommendedIsOther?html`<div className="hero-recommend-note">Best among your saved locations</div>`:null}
+    ${eventClose?html`<div className="hero-recommend-note">${recommendedWhy}</div>`:null}
   </div>
 </section>
 ${loading?html`<div className="loading">Reading the latest atmospheric forecast…</div>`:error?html`<div className="error">${error}<br/><button onClick=${()=>loadForecast(location)}>Try again</button></div>`:data?html`
-<section className="next-events" id="timeline-section"><div className="section-kicker"><span>NEXT SKY EVENTS</span><span>LOCAL TIME · ${data?.timezone||"Asia/Kolkata"}</span></div><div className="event-row"><article className="event-item event-sunset"><div className="event-icon">☼</div><div><span>Sunset</span><strong>${localTime(day?.sunset)}</strong><small>Colour & afterglow window</small></div><b>01</b></article><article className="event-item event-blue"><div className="event-icon">◒</div><div><span>Blue hour</span><strong>${localTime(twilight?.evening.blueStart)}</strong><small>Twilight photography</small></div><b>02</b></article><article className="event-item event-moon"><div className="event-icon">☾</div><div><span>Lunar halo watch</span><strong>${localTime(halo?.bestTime)}</strong><small>${halo?.label||"No estimate"}</small></div><b>03</b></article></div></section>
+<section className="next-events" id="timeline-section"><div className="section-kicker"><span>NEXT SKY EVENTS</span><span>LOCAL TIME · ${data?.timezone||"Asia/Kolkata"}</span></div><div className="event-row"><article className="event-item event-sunset"><div className="event-icon">☼</div><div><span>Sunset</span><strong>${localTime(day?.sunset)}</strong><small>Colour & afterglow window</small></div><b>01</b></article><article className="event-item event-blue"><div className="event-icon">◒</div><div><span>Blue hour</span><strong>${localTime(twilight?.evening.blueStart)}</strong><small>Twilight photography</small></div><b>02</b></article><article className="event-item event-moon"><div className="event-icon">☾</div><div><span>Moonlit cloudscape</span><strong>${localTime(moonlit?.bestTime)}</strong><small>${moonlit?.label||"No estimate"}</small></div><b>03</b></article><article className="event-item event-moon"><div className="event-icon">◎</div><div><span>Lunar halo</span><strong>${localTime(halo?.bestTime)}</strong><small>${halo?.label||"No estimate"}</small></div><b>04</b></article></div></section>
       <div className="date-strip">
         ${forecastDays.map(d=>html`<button key=${d.date} className=${selectedDate===d.date?"active":""} onClick=${()=>setSelectedDate(d.date)}><strong>${d.isToday?"Today":d.label}</strong><span>${d.date}</span></button>`)}
       </div>
 
-      <section className="module-grid" id="explore-section"><div className="section-kicker module-kicker"><span>THE THREE PHENOMENA</span><span>SELECT TO EXPLORE</span></div>
-        <button className=${"module-card "+(active==="sun"?"active":"")} onClick=${()=>setActive("sun")}>
-          <div className="module-top"><span className="module-icon">◉</span><span className="module-number">01 / SOLAR</span></div>
-          <div className="module-label">Sunrise & sunset colour</div>
-          <div className="module-score">${day?.dusk.colour??"—"}<small>/ 100</small></div>
-          <div className="module-status">${scoreWord(day?.dusk.colour??0)}</div>
-          <div className="module-meter"><span style=${{width:(day?.dusk.colour??0)+"%"}}></span></div>
+      <section className="module-grid" id="explore-section"><div className="section-kicker module-kicker"><span>FIVE SKY EXPERIENCES</span><span>SELECT TO EXPLORE</span></div>
+        <button className=${"module-card "+(active==="sunrise"?"active":"")} onClick=${()=>setActive("sunrise")}>
+          <div className="module-top"><span className="module-icon">🌅</span><span className="module-number">01 / MORNING</span></div>
+          <div className="module-label">Sunrise colour potential</div>
+          <div className="module-score">${day?.dawn?.colour??"—"}<small>/ 100</small></div>
+          <div className="module-status">${scoreWord(day?.dawn?.colour??0)}</div>
+          <div className="module-meter"><span style=${{width:(day?.dawn?.colour??0)+"%"}}></span></div>
+        </button>
+        <button className=${"module-card "+(active==="sunset"?"active":"")} onClick=${()=>setActive("sunset")}>
+          <div className="module-top"><span className="module-icon">🌇</span><span className="module-number">02 / EVENING</span></div>
+          <div className="module-label">Sunset colour potential</div>
+          <div className="module-score">${day?.dusk?.colour??"—"}<small>/ 100</small></div>
+          <div className="module-status">${scoreWord(day?.dusk?.colour??0)}</div>
+          <div className="module-meter"><span style=${{width:(day?.dusk?.colour??0)+"%"}}></span></div>
         </button>
         <button className=${"module-card "+(active==="twilight"?"active":"")} onClick=${()=>setActive("twilight")}>
           <div className="module-top"><span className="module-icon">☾</span><span className="module-number">02 / TWILIGHT</span></div>
@@ -529,8 +631,15 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
           <div className="module-status">Blue-hour times calculated astronomically</div>
           <div className="module-meter"><span style=${{width:(day?.dusk.confidence??0)+"%",background:"var(--blue)"}}></span></div>
         </button>
+        <button className=${"module-card "+(active==="moonlit"?"active":"")} onClick=${()=>setActive("moonlit")}>
+          <div className="module-top"><span className="module-icon">☾</span><span className="module-number">03 / MOONLIGHT</span></div>
+          <div className="module-label">Moonlit cloudscape · viewing potential</div>
+          <div className="module-score">${moonlit?.score??"—"}<small>/ 100</small></div>
+          <div className="module-status">${moonlit?.label||"No estimate yet"}</div>
+          <div className="module-meter"><span style=${{width:(moonlit?.score??0)+"%",background:"var(--blue)"}}></span></div>
+        </button>
         <button className=${"module-card "+(active==="halo"?"active":"")} onClick=${()=>setActive("halo")}>
-          <div className="module-top"><span className="module-icon">◎</span><span className="module-number">03 / LUNAR OPTICS</span></div>
+          <div className="module-top"><span className="module-icon">◎</span><span className="module-number">04 / LUNAR OPTICS</span></div>
           <div className="module-label">22° lunar halo · viewing potential</div>
           <div className="module-score">${halo?.score??"—"}<small>/ 100</small></div>
           <div className="module-status">${halo?.label||"No estimate yet"}</div>
@@ -539,7 +648,35 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
       </section>
 
       <section className="content-panel" id="explore-details">
-        ${active==="sun"?html`
+        ${active==="moonlit"?html`
+          <div className="panel-heading">
+            <div><div className="eyebrow">Module 03 · Moonlight & cloud texture</div><h2>Moonlit cloudscape watch</h2><p>Look for a bright Moon illuminating broken layers of cloud. Mid-level cloud cover can indicate texture, but cannot identify altocumulus by itself.</p></div>
+            <div className="confidence">${moonlit?.confidence??0}% data confidence · not event probability</div>
+          </div>
+          <div className="detail-grid">
+            <div className="detail-card">
+              <h3>Most favourable sampled moment</h3>
+              <div className="big-times">
+                <div className="time-block"><span>Local time</span><strong>${localTime(moonlit?.bestTime)}</strong></div>
+                <div className="time-block"><span>Moon altitude</span><strong>${moonlit?.moonAltitude==null?"—":moonlit.moonAltitude+"°"}</strong></div>
+              </div>
+              <div className="metrics">
+                <div className="metric"><span>Moon phase</span><strong>${moonlit?.phase||"—"}</strong><small>${(moonlit?.illumination??0)+"% illuminated"}</small></div>
+                <div className="metric"><span>Moonlight</span><strong>${moonlit?.moonlightScore??0}/100</strong><small>Brightness contribution</small></div>
+                <div className="metric"><span>Mid-level cloud</span><strong>${cap(moonlit?.clouds?.mid)}</strong><small>Texture proxy · not cloud type</small></div>
+                <div className="metric"><span>Low-cloud obstruction</span><strong>${cap(moonlit?.clouds?.low)}</strong><small>Lower can mean clearer Moon</small></div>
+              </div>
+            </div>
+            <div className="detail-card"><h3>Signals behind this estimate</h3><div className="reason-list">${(moonlit?.clouds?cloudReasons(moonlit.clouds):["Moon altitude and cloud data are not sufficient to estimate tonight's conditions."]).map((x,i)=>html`<div className="reason" key=${i}><i className="reason-dot"></i><span>${x}</span></div>`)}</div></div>
+          </div>
+          <div className="metrics">
+            <div className="metric"><span>Moonlit cloudscape</span><strong>${moonlit?.score??0}/100</strong><small>${moonlit?.label||"—"}</small></div>
+            <div className="metric"><span>Mid-cloud texture signal</span><strong>${moonlit?.midTextureScore==null?"Unknown":moonlit.midTextureScore+"/100"}</strong><small>Forecast cover proxy</small></div>
+            <div className="metric"><span>Moon altitude</span><strong>${moonlit?.moonAltitude==null?"—":moonlit.moonAltitude+"°"}</strong><small>Above local horizon</small></div>
+            <div className="metric"><span>Viewing confidence</span><strong>${moonlit?.confidence??0}%</strong><small>Input completeness and proxy penalty</small></div>
+          </div>
+          <div className="note"><span className="pill warn">Important limitation</span><br/>${moonlit?.caveat||"Cloud species, thickness and movement are not directly forecast here."}</div>
+        `:active==="sun"?html`
           <div className="panel-heading">
             <div><div className="eyebrow">Module 01 · Solar colour</div><h2>${locName} · ${day?.label}</h2><p>Separate estimates for direct Sun visibility and colour potential. Colour can still develop after the solar disc disappears.</p></div>
             <div className="confidence">${day?.dusk.confidence??0}% confidence estimate</div>
@@ -563,6 +700,7 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
             <div className="metric"><span>Afterglow potential</span><strong>${day?.dusk.afterglow+"/100"}</strong><small>Post-sunset colour</small></div>
             <div className="metric"><span>Dawn colour</span><strong>${day?.dawn.colour+"/100"}</strong><small>Eastern-sky estimate</small></div>
           </div>
+          <button className="score-explain-link" onClick=${()=>setNavSection("scores")}>How were these scores calculated? <span>Explore the scoring method →</span></button>
           <div className="note">Confidence estimates are conservative and rule-based, not statistically calibrated. The current model samples forecast cloud layers at the location, not a full east/west horizon scan. Local terrain, distant cloud banks and aerosol optical depth can materially change the actual view. Treat this as a planning signal, not a guaranteed colourful sunset.</div>
           <div className="detail-card forecast-provenance">
             <h3>Forecast provenance · ${data?.scoring?.version||"legacy model"}</h3>
@@ -636,6 +774,16 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
 <button onClick=${()=>setNavSection("sunset")}>Open sunset forecast ↗</button>
 <button onClick=${()=>setNavSection("explore")}>Twilight and lunar halo ↗</button>
 </div>
+
+<section className="skywatch-manifesto" aria-label="The Skywatch philosophy">
+  <div className="manifesto-orbit" aria-hidden="true"><span className="manifesto-sun"></span><span className="manifesto-moon"></span></div>
+  <div className="manifesto-copy">
+    <div className="eyebrow">A REASON TO LOOK UP</div>
+    <h1>Chase the Sun. Follow the Moon.<br/><em>Find your connection to nature.</em></h1>
+    <p>Wake up for the first light. Follow the Moon through passing clouds. Notice the colours, the quiet transitions, and the extraordinary moments above us. Skywatch helps you know when to look and where to go — so you can step outside and experience them for yourself.</p>
+    <span className="manifesto-signoff">LOOK UP. THE SKY IS ALWAYS CHANGING.</span>
+  </div>
+</section>
 </section>
 <section className="app-screen ${navSection==="sunrise"?"screen-active":"screen-hidden"}" id="screen-sunrise">
 <section className="screen-detail">
@@ -659,20 +807,22 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
         <h1>Find the sky.<br/><em>Choose the view.</em></h1>
         <p>Compare the places you follow and find the most promising viewpoint for the light you want to photograph.</p>
         <div className="discover-controls">
-          <label>REGION <select value=${discoverRegion} onChange=${e=>setDiscoverRegion(e.target.value)}><option value="saved">My saved locations</option><option value="kerala">Kerala · saved locations</option></select></label>
-          <label>PHOTOGRAPH <select value=${discoverTarget} onChange=${e=>setDiscoverTarget(e.target.value)}><option value="sunset">Dramatic sunset</option><option value="afterglow">Afterglow</option><option value="sunset-visibility">Direct Sun visibility</option><option value="sunrise">Sunrise colours</option></select></label>
+          <label>SKY EXPERIENCE / RANKING <select value=${discoverTarget} onChange=${e=>setDiscoverTarget(e.target.value)}>
+            <optgroup label="Sunrise · eastern horizon"><option value="sunrise-colour">Morning sky colour</option><option value="sunrise-visibility">Direct Sun visibility</option></optgroup>
+            <optgroup label="Sunset · western horizon"><option value="sunset-colour">Evening sky colour</option><option value="sunset-afterglow">Afterglow potential</option><option value="sunset-visibility">Direct Sun visibility</option></optgroup>
+          </select></label>
         </div>
       </div>
       <div className="discover-summary"><span className="eyebrow">YOUR LOCATION SHORTLIST</span><strong>${discoverRanked.length} places compared</strong><small>Rankings use each saved location's forecast. They are heuristic potential scores, not calibrated success probabilities.</small></div>
       <div className="discover-list">
         ${discoverRanked.map((item,index)=>html`
           <article className="discover-card" key=${item.loc.id}>
-            <div className="discover-rank">${String(index+1).padStart(2,"0")}</div>
+            <div className="discover-thumb">${item.photo?.url?html`<img src=${item.photo.url} alt=${"Photograph of "+item.loc.name} loading="lazy"/>`:html`<span>☼</span>`}<small>${String(index+1).padStart(2,"0")}</small></div>
             <div className="discover-main">
               <div className="discover-place-head"><div><h3>${item.loc.name}</h3><p>${item.loc.subtitle||Number(item.loc.latitude).toFixed(3)+", "+Number(item.loc.longitude).toFixed(3)}</p></div><span className="discover-score">${item.score}<small>/100</small></span></div>
               <div className="discover-track"><i style=${{width:item.score+"%"}}></i></div>
               <div className="discover-reason">${item.reason}</div>
-              <div className="discover-meta"><span>${item.label}</span><span>Sunset ${item.forecast?localTime(item.forecast.sunset):"—"}</span><span>${item.confidence}</span></div>
+              <div className="discover-meta"><span>${item.label}</span><span>${discoverIsSunrise?"Sunrise":"Sunset"} ${item.eventTime?localTime(item.eventTime):"—"}</span><span>${item.confidence}</span></div>
             </div>
             <button className="discover-open" onClick=${()=>{setLocation(item.loc.id);setNavSection("today");document.querySelector(".sky-canvas")?.scrollIntoView({behavior:"smooth"});}}>View forecast ↗</button>
           </article>`)}
@@ -682,7 +832,7 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
       <div className="photo-import">
         <div className="eyebrow">BUILD YOUR VIEWPOINT LIBRARY</div>
         <h2>Add a place from a photograph</h2>
-        <p>Choose a photo. Skywatch will look for its GPS location and capture time on your device. Your photo stays on your device.</p>
+        <p>Choose a photo. Skywatch reads its GPS and capture details on your device, then saves an optimized photograph with the viewpoint so it can appear in your recommendations.</p>
         <label className="photo-drop">
           <input type="file" accept="image/*" onChange=${handlePhotoSelect}/>
           <span className="photo-drop-icon">＋</span><strong>Choose photo</strong><small>Original camera photos work best. Shared or edited copies may have location data removed.</small>
@@ -713,11 +863,11 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
             </div>
           </div>`:null}
       </div>
-<div className="discover-note">Privacy: metadata is processed locally in your browser. Saved viewpoints retain coordinates and descriptive details, not the original photograph.</div>
+<div className="discover-note">Privacy: EXIF metadata is read in your browser. Skywatch stores an optimized JPEG in private project storage and keeps its metadata with the saved viewpoint. Images are served through expiring signed URLs.</div>
     </section>
 
 </section>
-<section className="app-screen ${navSection==="places"?"screen-active":"screen-hidden"}" id="screen-places">    ${showLocations?html`
+<section className="app-screen ${navSection==="places"?"screen-active":"screen-hidden"}" id="screen-places">    ${(showLocations||navSection==="places")?html`
       <section className="locations-screen observatory-locations" aria-label="Location management">
         <div className="locations-heading">
           <div><div className="eyebrow">FIELD OBSERVATORY / STATIONS</div><h2>Your observing locations</h2><p>Choose where Skywatch looks at the sky. Each station keeps its own coordinates, elevation and local time.</p></div>
@@ -725,7 +875,7 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
         </div>
         <div className="location-toolbar">
           <div className="location-count"><strong>${locations.filter(x=>!x.is_archived).length}</strong><span>ACTIVE STATIONS</span><i>·</i><strong>${locations.filter(x=>x.is_favourite&&!x.is_archived).length}</strong><span>FAVOURITES</span></div>
-          <button className="location-add" onClick=${startNewLocation}>＋ Add a location</button>
+          <span className="location-catalogue-note">SHARED CATALOGUE · SAVE PLACES TO YOUR ACCOUNT</span>
         </div>
         <div className="location-search">
           <div><span className="eyebrow">FIND A PLACE</span><p>Type to see live results. Select a place to add it directly to your stations.</p></div>
@@ -737,14 +887,12 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
         <div className="saved-locations-list">
           ${locations.filter(loc=>!loc.is_archived).map(loc=>html`
             <article key=${loc.id} className=${"saved-location-card observatory-location-card "+(location===loc.id?"is-current":"")}>
-              <div className="location-card-top"><div className="location-card-tags">${location===loc.id?html`<span className="location-tag tag-current">CURRENT STATION</span>`:null}${loc.is_primary?html`<span className="location-tag">PRIMARY</span>`:null}${loc.is_favourite?html`<span className="location-tag tag-favourite">★ FAVOURITE</span>`:null}</div><button className="location-more" onClick=${()=>startEditLocation(loc)}>Edit details ↗</button></div>
+              <div className="location-card-top"><div className="location-card-tags">${location===loc.id?html`<span className="location-tag tag-current">CURRENT STATION</span>`:null}${loc.is_primary?html`<span className="location-tag">PRIMARY</span>`:null}${loc.is_favourite?html`<span className="location-tag tag-favourite">★ FAVOURITE</span>`:null}</div>null</div>
               <h3>${loc.name}</h3><p className="location-subtitle">${loc.subtitle||"Saved observation location"}</p>
               <div className="location-coordinates"><span>LAT <strong>${Number(loc.latitude).toFixed(4)}°</strong></span><span>LON <strong>${Number(loc.longitude).toFixed(4)}°</strong></span><span>ELEV <strong>${loc.elevation_m??0} m</strong></span></div>
               <div className="location-card-bottom"><span className="location-zone">${loc.timezone||"Timezone not set"} · ${loc.coordinates_verified?"Coordinates verified":"Approximate coordinates"}</span><div className="location-card-actions">
                 ${location!==loc.id?html`<button className="location-use" disabled=${locationBusy} onClick=${()=>{setLocation(loc.id);setShowLocations(false);}}>Observe here</button>`:html`<span className="location-active-label">Observing here ✓</span>`}
-                <button aria-label=${loc.is_favourite?"Remove favourite":"Add favourite"} disabled=${locationBusy} onClick=${()=>locationAction(loc.id,"favourite",!loc.is_favourite)}>${loc.is_favourite?"★":"☆"}</button>
-                ${!loc.is_primary?html`<button disabled=${locationBusy} onClick=${()=>locationAction(loc.id,"primary")}>Set primary</button>`:null}
-                <button disabled=${locationBusy} onClick=${()=>locationAction(loc.id,"archive")}>${"Archive"}</button>
+                null
               </div></div>
             </article>`)}
         </div>
@@ -782,7 +930,7 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
       </div>
       <div>
         <div className="form-grid">
-          <div className="field"><label>Phenomenon</label><select value=${phenomenon} onChange=${e=>setPhenomenon(e.target.value)}><option value="sunrise_sunset">Sunrise / sunset</option><option value="twilight">Twilight / blue hour</option><option value="lunar_halo">Lunar halo</option></select></div>
+          <div className="field"><label>Phenomenon</label><select value=${phenomenon} onChange=${e=>setPhenomenon(e.target.value)}><option value="sunrise_sunset">Sunrise / sunset</option><option value="twilight">Twilight / blue hour</option><option value="moonlit_cloudscape">Moonlit cloudscape</option><option value="lunar_halo">Lunar halo</option></select></div>
           <div className="field"><label>Location</label><select value=${location} onChange=${e=>setLocation(e.target.value)}>${locations.filter(x=>!x.is_archived).map(x=>html`<option value=${x.id}>${x.name}</option>`)}</select></div>
           <div className="field full"><label>Observed quality · 1 poor to 5 exceptional</label><div className="rating">${[1,2,3,4,5].map(n=>html`<button type="button" className=${rating===n?"selected":""} onClick=${()=>setRating(n)}>${n} ★</button>`)}</div></div>
           <div className="field full"><label>What did you observe?</label><textarea value=${notes} onChange=${e=>setNotes(e.target.value)} placeholder="Cloud shape, colour, halo clarity, duration, direction…"></textarea></div>
@@ -822,39 +970,18 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
       </section>
 
       <section className="content-panel" id="explore-details">
-        ${active==="sun"?html`
-          <div className="panel-heading">
-            <div><div className="eyebrow">Module 01 · Solar colour</div><h2>${locName} · ${day?.label}</h2><p>Separate estimates for direct Sun visibility and colour potential. Colour can still develop after the solar disc disappears.</p></div>
-            <div className="confidence">${day?.dusk.confidence??0}% confidence estimate</div>
-          </div>
+        ${active==="sunrise"?html`
+          <div className="panel-heading"><div><div className="eyebrow">Module 01 · Eastern horizon</div><h2>${locName} · Sunrise · ${day?.label}</h2><p>Morning colour and eastern-horizon visibility, calculated from morning atmospheric conditions.</p></div><div className="confidence">${day?.dawn?.confidence??0}% confidence estimate</div></div>
           <div className="detail-grid">
-            <div className="detail-card">
-              <h3>Sunrise and sunset · local time</h3>
-              <div className="big-times">
-                <div className="time-block sunrise"><span>Sunrise</span><strong>${localTime(day?.sunrise)}</strong></div>
-                <div className="time-block sunset"><span>Sunset</span><strong>${fmtTime(day?.sunset)}</strong></div>
-              </div>
-            </div>
-            <div className="detail-card">
-              <h3>What the atmosphere suggests · sunset</h3>
-              <div className="reason-list">${cloudReasons(day?.conditions.evening).map((x,i)=>html`<div className="reason" key=${i}><i className="reason-dot"></i><span>${x}</span></div>`)}</div>
-            </div>
-          </div>
-          <div className="metrics">
-            <div className="metric"><span>Sun visibility</span><strong>${day?.dusk.visibility+"/100"}</strong><small>Horizon obstruction proxy</small></div>
-            <div className="metric"><span>Colour potential</span><strong>${day?.dusk.colour+"/100"}</strong><small>Golden · pink · peach</small></div>
-            <div className="metric"><span>Afterglow potential</span><strong>${day?.dusk.afterglow+"/100"}</strong><small>Post-sunset colour</small></div>
-            <div className="metric"><span>Dawn colour</span><strong>${day?.dawn.colour+"/100"}</strong><small>Eastern-sky estimate</small></div>
-          </div>
-          <div className="note">Confidence estimates are conservative and rule-based, not statistically calibrated. The current model samples forecast cloud layers at the location, not a full east/west horizon scan. Local terrain, distant cloud banks and aerosol optical depth can materially change the actual view. Treat this as a planning signal, not a guaranteed colourful sunset.</div>
-          <div className="detail-card forecast-provenance">
-            <h3>Forecast provenance · ${data?.scoring?.version||"legacy model"}</h3>
-            <p>Requested station: ${data?.provenance?.requested?.latitude?.toFixed?.(4)??"—"}°, ${data?.provenance?.requested?.longitude?.toFixed?.(4)??"—"}° · ${data?.provenance?.requested?.elevation_m??"—"} m</p>
-            <p>Open-Meteo grid: ${data?.provenance?.providerGrid?.latitude?.toFixed?.(4)??"—"}°, ${data?.provenance?.providerGrid?.longitude?.toFixed?.(4)??"—"}° · ${data?.provenance?.providerGrid?.elevation_m??"—"} m</p>
-            <p>Model: ${data?.provenance?.model||"Provider model not specified"} · Generated: ${data?.generatedAt?fmtDateTime(data.generatedAt):"—"}</p>
-            <p>${data?.scoring?.note||"Scoring methodology metadata unavailable."}</p>
-          </div>
-        `:active==="twilight"?html`
+            <div className="detail-card"><h3>Morning observation window</h3><div className="big-times"><div className="time-block sunrise"><span>Sunrise · local time</span><strong>${localTime(day?.sunrise)}</strong></div><div className="time-block"><span>Blue hour begins</span><strong>${localTime(twilight?.morning?.blueStart)}</strong></div></div><div className="metrics"><div className="metric"><span>Colour potential</span><strong>${day?.dawn?.colour??0}/100</strong></div><div className="metric"><span>Sun visibility</span><strong>${day?.dawn?.visibility??0}/100</strong></div></div></div>
+            <div className="detail-card"><h3>Morning atmospheric signals</h3><div className="reason-list">${cloudReasons(day?.conditions?.morning).map((x,i)=>html`<div className="reason" key=${i}><i className="reason-dot"></i><span>${x}</span></div>`)}</div></div>
+          </div><div className="note">Sunrise is scored independently using morning forecast conditions. Evening cloud conditions do not affect this score.</div>
+        `:active==="sunset"?html`
+          <div className="panel-heading"><div><div className="eyebrow">Module 02 · Western horizon</div><h2>${locName} · Sunset · ${day?.label}</h2><p>Evening colour, direct Sun visibility and post-sunset afterglow, calculated from evening atmospheric conditions.</p></div><div className="confidence">${day?.dusk?.confidence??0}% confidence estimate</div></div>
+          <div className="detail-grid">
+            <div className="detail-card"><h3>Evening observation window</h3><div className="big-times"><div className="time-block sunset"><span>Sunset · local time</span><strong>${localTime(day?.sunset)}</strong></div><div className="time-block"><span>Golden hour begins</span><strong>${localTime(twilight?.evening?.goldenStart)}</strong></div></div><div className="metrics"><div className="metric"><span>Colour potential</span><strong>${day?.dusk?.colour??0}/100</strong></div><div className="metric"><span>Sun visibility</span><strong>${day?.dusk?.visibility??0}/100</strong></div><div className="metric"><span>Afterglow potential</span><strong>${day?.dusk?.afterglow??0}/100</strong></div></div></div>
+            <div className="detail-card"><h3>Evening atmospheric signals</h3><div className="reason-list">${cloudReasons(day?.conditions?.evening).map((x,i)=>html`<div className="reason" key=${i}><i className="reason-dot"></i><span>${x}</span></div>`)}</div></div>
+          </div><div className="note">This is a regional cloud-and-atmosphere estimate, not a live view of the western horizon. Local low-cloud banks, haze, cloud gaps and illumination can differ from the forecast grid; treat the score as a watch suggestion, not a promise.</div>        `:active==="twilight"?html`
           <div className="panel-heading">
             <div><div className="eyebrow">Module 02 · Light transitions</div><h2>Twilight and blue hour</h2><p>Solar timing is calculated from location and date. The visual blue-hour window is an operational photographic definition.</p></div>
             <div className="confidence">${day?.dusk.confidence??0}% confidence estimate</div>
@@ -917,11 +1044,52 @@ ${loading?html`<div className="loading">Reading the latest atmospheric forecast�
       <div>SKYWATCH · ${locations.filter(x=>!x.is_archived).map(x=>x.name).join(" + ")}<br/>Solar calculations: compact NOAA-style approximation · Times in ${data?.timezone||"Asia/Kolkata"}</div>
       <div>Weather: <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a> · CC BY 4.0<br/>Forecast scores are heuristic estimates, not official warnings.</div>
     </footer>
+<section className=${"app-screen "+(navSection==="scores"?"screen-active":"screen-hidden")} id="screen-scores">
+<section className="content-panel score-methodology">
+<div className="journal-heading"><div className="eyebrow">OPEN METHODOLOGY / SCORE TRANSPARENCY</div><h2>How Skywatch calculates its scores</h2><p>Every score is an estimate built from forecast signals. Explore the ingredients, their influence and what the model cannot yet know.</p></div>
+<div className="score-method-intro"><strong>${data?.scoring?.version||"Current scoring model"}</strong><span>Location: ${locName} · ${day?.label||"Selected forecast day"}</span><p>Scores are heuristic indicators of observing potential, not probabilities, guarantees or a measure of how beautiful the sky will be.</p></div>
+<div className="score-method-block"><div className="eyebrow">01 / SUNSET COLOUR</div><h3>${day?.dusk?.colour??"—"}/100 · ${scoreWord(day?.dusk?.colour??0)}</h3><p>Estimates the opportunity for colourful illumination around sunset. Uses hourly samples at 45 minutes before, 15 minutes before and 15 minutes after sunset.</p><div className="score-weight-list">
+<div><span>High cloud</span><b>27%</b><small>${cap(day?.conditions?.evening?.high)} · Potential illuminated cloud texture</small></div>
+<div><span>Mid-level cloud</span><b>23%</b><small>${cap(day?.conditions?.evening?.mid)} · Cloud structure and colour-catching surfaces</small></div>
+<div><span>Low cloud</span><b>12%</b><small>${cap(day?.conditions?.evening?.low)} · Can obstruct the sun and horizon</small></div>
+<div><span>Modelled visibility</span><b>18%</b><small>${day?.conditions?.evening?.visibility!=null?(day.conditions.evening.visibility/1000).toFixed(1)+" km":"Unavailable"} · Regional clarity proxy</small></div>
+<div><span>Precipitation probability</span><b>10%</b><small>${cap(day?.conditions?.evening?.precip)}</small></div>
+<div><span>Relative humidity</span><b>10%</b><small>${cap(day?.conditions?.evening?.humidity)}</small></div></div><p className="score-caveat">Weights are normalized over available inputs. Missing inputs are omitted, not treated as zero.</p></div>
+<div className="score-method-block"><div className="eyebrow">02 / POST-SUNSET AFTERGLOW</div><h3>${day?.dusk?.afterglow??"—"}/100 · ${scoreWord(day?.dusk?.afterglow??0)}</h3><p>Calculated separately from direct sun visibility. Uses hourly samples at 15, 45 and 75 minutes after sunset. Distant or higher clouds may remain illuminated after sunset.</p><div className="score-weight-list">
+<div><span>High cloud</span><b>34%</b><small>${cap(day?.conditions?.evening?.high)} · Main potential surface for lingering illumination</small></div>
+<div><span>Mid-level cloud</span><b>30%</b><small>${cap(day?.conditions?.evening?.mid)} · Important cloud structure contribution</small></div>
+<div><span>Low cloud</span><b>8%</b><small>${cap(day?.conditions?.evening?.low)} · Soft modifier, not a direct-sunset veto</small></div>
+<div><span>Modelled visibility</span><b>10%</b><small>${day?.conditions?.evening?.visibility!=null?(day.conditions.evening.visibility/1000).toFixed(1)+" km":"Unavailable"} · Modest clarity influence</small></div>
+<div><span>Precipitation probability</span><b>10%</b><small>${cap(day?.conditions?.evening?.precip)}</small></div>
+<div><span>Relative humidity</span><b>8%</b><small>${cap(day?.conditions?.evening?.humidity)}</small></div></div><p className="score-caveat">A good afterglow can still occur when low clouds hide the solar disc.</p></div>
+<div className="score-method-block"><div className="eyebrow">03 / SUN VISIBILITY</div><h3>${day?.dusk?.visibility??"—"}/100</h3><p>Regional obstruction proxy: total cloud cover (45%) and low-cloud cover (55%). It is not a west-facing horizon scan.</p><div className="score-weight-list"><div><span>Total cloud cover</span><b>45%</b><small>${cap(day?.conditions?.evening?.total)}</small></div><div><span>Low cloud cover</span><b>55%</b><small>${cap(day?.conditions?.evening?.low)}</small></div></div></div>
+<div className="score-method-block"><div className="eyebrow">04 / CONFIDENCE</div><h3>${day?.dusk?.confidence??"—"}% · Data confidence estimate</h3><p>Not the probability that a prediction will come true. It is a conservative rule-based indicator based on available forecast inputs, forecast lead time and known model limitations. It is not statistically calibrated.</p></div>
+<div className="score-method-block"><div className="eyebrow">05 / WHAT THE MODEL CANNOT SEE YET</div><h3>Why reality can differ</h3><ul className="score-limit-list"><li>Exact cloud height, species, optical thickness and movement.</li><li>Local cloud banks on the eastern or western horizon.</li><li>Terrain, buildings, trees and the observer's viewing direction.</li><li>Detailed aerosol composition and reliable local haze measurements.</li><li>Cloud illumination and colour as they evolve minute by minute.</li></ul><p>Weather data is supplied by Open-Meteo. The forecast grid may differ from conditions at your exact observing point.</p></div>
+<div className="score-method-footer"><strong>Help Skywatch learn from the real sky.</strong><p>Record what you observed in Journal — including when the sun was hidden but the afterglow was beautiful.</p><button className="save-button" onClick=${()=>setNavSection("journal")}>Open observation journal</button></div>
+</section></section>
+<section className=${"app-screen "+(navSection==="settings"?"screen-active":"screen-hidden")} id="screen-settings">
+  <section className="content-panel account-settings">
+    <div className="journal-heading"><div className="eyebrow">YOUR SKYWATCH ACCOUNT</div><h2>Settings & preferences</h2><p>Personalise the observing experience across your saved places.</p></div>
+    ${account?html`
+      <div className="settings-account-row"><div><span className="eyebrow">SIGNED IN AS</span><strong>${account.email||"Skywatch member"}</strong></div><button className="manage-locations-button" onClick=${signOut}>Sign out</button></div>
+      <div className="settings-grid">
+        <label className="field"><span>Preferred sky event</span><select value=${preferences.preferred_observation} onChange=${e=>setPreferences({...preferences,preferred_observation:e.target.value})}><option value="sunrise">Sunrise</option><option value="sunset">Sunset</option><option value="twilight">Twilight / blue hour</option><option value="moonlit_cloudscape">Moonlit cloudscape</option><option value="lunar_halo">Lunar halo</option></select></label>
+        <label className="field"><span>Measurement units</span><select value=${preferences.units} onChange=${e=>setPreferences({...preferences,units:e.target.value})}><option value="metric">Metric (km, metres, °C)</option><option value="imperial">Imperial (miles, feet, °F)</option></select></label>
+        <label className="field"><span>Timezone override (optional)</span><input value=${preferences.timezone_override} placeholder=${data?.timezone||"Asia/Kolkata"} onChange=${e=>setPreferences({...preferences,timezone_override:e.target.value})}/><small>Leave blank to use each observing location timezone.</small></label>
+      </div>
+      <button className="save-button" disabled=${preferencesBusy} onClick=${savePreferences}>${preferencesBusy?"Saving…":"Save preferences"}</button>
+      ${preferencesMessage?html`<p className="form-message">${preferencesMessage}</p>`:null}
+      <div className="settings-account-row"><div><span className="eyebrow">SAVED PLACES</span><strong>${bookmarks.length} places in your personal list</strong></div><button className="manage-locations-button" onClick=${()=>setNavSection("places")}>View places</button></div>
+      <p className="settings-note">Your observations, saved places and uploaded photographs are associated with this account. Shared forecasts and the public location catalogue remain available without signing in.</p>
+    `:html`<div className="account-empty"><h3>Your personal observatory starts here.</h3><p>Sign in to save places, keep a private field journal, upload sky photographs and sync your preferences.</p><button className="save-button" onClick=${()=>window.location.href="/login?next="+encodeURIComponent("/")}>Sign in / create account</button></div>`}
+  </section>
+</section>
 <nav className="main-nav native-nav" aria-label="Main navigation">
 <button className=${navSection==="today"?"nav-active":""} onClick=${()=>setNavSection("today")}><span className="nav-icon">⌂</span><span>Today</span></button>
 <button className=${navSection==="discover"?"nav-active":""} onClick=${()=>setNavSection("discover")}><span className="nav-icon">◎</span><span>Discover</span></button>
 <button className=${navSection==="places"?"nav-active":""} onClick=${()=>setNavSection("places")}><span className="nav-icon">⌖</span><span>Places</span></button>
 <button className=${navSection==="journal"?"nav-active":""} onClick=${()=>setNavSection("journal")}><span className="nav-icon">▤</span><span>Journal</span></button>
+<button className=${navSection==="scores"?"nav-active":""} onClick=${()=>setNavSection("scores")}><span className="nav-icon">∑</span><span>Scores</span></button>
 <button className=${navSection==="settings"?"nav-active":""} onClick=${()=>setNavSection("settings")}><span className="nav-icon">⚙</span><span>Settings</span></button>
 </nav>
   </main>`;

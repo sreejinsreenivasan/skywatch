@@ -1,0 +1,1 @@
+.research-nav-link{color:var(--amber);font:9px var(--mono);letter-spacing:.12em;text-decoration:none;text-transform:uppercase;white-space:nowrap;border-bottom:1px solid transparent;padding:8px 0}.research-nav-link:hover{border-color:var(--amber)}@media(max-width:760px){.research-nav-link{font-size:8px;letter-spacing:.06em}.topbar{flex-wrap:wrap}.header-location{flex-wrap:wrap}}

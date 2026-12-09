@@ -1,5 +1,20 @@
-# Hatchable project manifest. This file marks the folder as a
-# Hatchable project and declares the services it uses.
-# Reference: https://hatchable.com/docs/developers/config
-name = "Skywatch"
-description = "Atmospheric intelligence for Minalur and Peruvanmala, Kerala: explainable sunrise/sunset colour, twilight and blue-hour, and lunar halo forecasts."
+[auth]
+enabled = true
+providers = ["email"]
+signup = "open"
+
+[db.tables.user_saved_locations]
+read = "own"
+write = "own"
+
+[db.tables.user_preferences]
+read = "own"
+write = "own"
+
+[db.tables.user_observations]
+read = "own"
+write = "own"
+
+[db.tables.user_location_photos]
+read = "own"
+write = "own"
